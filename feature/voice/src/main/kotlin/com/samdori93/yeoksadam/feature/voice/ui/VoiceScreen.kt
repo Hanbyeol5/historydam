@@ -100,6 +100,7 @@ fun VoiceScreen(
     onReset: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onFigureShown: () -> Unit = {},
 ) {
     val orientation by rememberCameraOrientation()
     var anchor by remember { mutableFloatStateOf(Float.NaN) }
@@ -138,6 +139,14 @@ fun VoiceScreen(
             else -> angleDiff(orientation.heading, anchor)
         }
         val outOfView = abs(offsetDeg) > H_FOV / 2 + 8
+
+        // 인물이 화면에 보이면 그때 말을 건다 — 3D 는 실제 공간에 세워져 카메라 화면 안에 들어왔을 때
+        val visible = when {
+            use3d -> tracking == null && aim?.let { abs(it.first) <= H_FOV / 2 } == true
+            waitingAr -> false
+            else -> figure != null && !outOfView
+        }
+        LaunchedEffect(visible) { if (visible) onFigureShown() }
         if (!use3d && !waitingAr) {
             val pxPerDeg = maxWidth.value / H_FOV
             val x by animateFloatAsState(offsetDeg * pxPerDeg, label = "figure-x")

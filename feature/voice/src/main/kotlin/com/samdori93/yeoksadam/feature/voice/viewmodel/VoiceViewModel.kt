@@ -81,33 +81,52 @@ class VoiceViewModel @Inject constructor(
     private var ttsReady = false
     private var player: MediaPlayer? = null
     private var speakJob: Job? = null
-    /** 이번에 처음 만나 건넨 첫인사 (저장하지 않고 맨 위에 둔다) */
+    /** 들어올 때 인물이 먼저 건넨 인사 (저장하지 않고, 그때까지의 대화 바로 뒤에 둔다) */
     private var hello: ChatMessage? = null
 
+    /** 인사를 건넬 때까지 있던 대화 수 — 인사는 이 뒤에 끼운다 */
+    private var helloAfter = 0
+
+    /** 인물 · 지난 대화를 다 읽었는지, 화면에 인물이 나타났는지, 이미 인사했는지 */
+    private var loaded = false
+    private var shown = false
+    private var greeted = false
+
     init {
-        tts = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = Locale.KOREAN
-                ttsReady = true
-            }
-        }
+        openDeviceVoice(GOOGLE_TTS)
         viewModelScope.launch {
             val nf = getFigure(figureId)
             _uiState.update { it.copy(figure = nf) }
             val history = chatRepository.getChatHistory(figureId).first()
-            if (history.isEmpty() && nf != null) {
-                // 처음 만났으면 첫인사를 목소리로
-                val h = ChatMessage(Role.FIGURE, greeting(nf))
-                hello = h
-                _uiState.update { it.copy(lines = listOf(h)) }
-                speak(h.text)
-            } else {
-                _uiState.update { it.copy(resumed = history.isNotEmpty()) }
-            }
+            _uiState.update { it.copy(lines = history, resumed = history.isNotEmpty()) }
+            loaded = true
+            // 인물이 이미 화면에 나타났으면 바로 말을 건다 (아니면 나타날 때 [onFigureShown])
+            if (shown) greet()
             chatRepository.getChatHistory(figureId).collect { list ->
-                _uiState.update { it.copy(lines = listOfNotNull(hello) + list) }
+                _uiState.update { it.copy(lines = withHello(list)) }
             }
         }
+    }
+
+    /**
+     * 인물이 화면에 나타났다 — AR 은 카메라 화면에 3D 인물이 세워져 보일 때, 2D · 초상화는 화면이 열릴 때.
+     * 이때 처음 한 번 인물이 먼저 말을 건다 (처음 만남 · 다시 만남 · 유적 현장인지에 따라).
+     */
+    fun onFigureShown() {
+        shown = true
+        if (loaded) greet()
+    }
+
+    private fun greet() {
+        if (greeted) return
+        val nf = _uiState.value.figure ?: return
+        greeted = true
+        val history = _uiState.value.lines
+        val h = ChatMessage(Role.FIGURE, greeting(nf, returning = history.isNotEmpty()))
+        hello = h
+        helloAfter = history.size
+        _uiState.update { it.copy(lines = history + h) }
+        speak(h.text)
     }
 
     /** 마이크: 연속 대화 시작 / 멈춤 */
@@ -147,8 +166,10 @@ class VoiceViewModel @Inject constructor(
             stopSpeaking()
             chatRepository.clearHistory(figureId)
             val nf = _uiState.value.figure ?: return@launch
-            val h = ChatMessage(Role.FIGURE, greeting(nf))
+            val h = ChatMessage(Role.FIGURE, greeting(nf, returning = false))
+            greeted = true
             hello = h
+            helloAfter = 0
             _uiState.update { it.copy(lines = listOf(h), resumed = false) }
             speak(h.text)
         }
@@ -247,8 +268,7 @@ class VoiceViewModel @Inject constructor(
                 done.complete(Unit)
             }
         })
-        engine.setPitch(if (_uiState.value.figure?.figure?.style == "lady") 1.05f else 0.85f)
-        engine.setSpeechRate(0.95f)
+        applyDeviceVoice(engine)
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "reply")
         val start = System.currentTimeMillis()
         while (!done.isCompleted) {
@@ -257,6 +277,57 @@ class VoiceViewModel @Inject constructor(
             delay(80)
         }
         _uiState.update { it.copy(revealed = text.length) }
+    }
+
+    /**
+     * 기기 음성 엔진을 연다 — 남성·여성 한국어 음성을 이름으로 고를 수 있는 구글 음성을 먼저, 없으면 기기 기본 엔진.
+     * (삼성 기본 엔진은 음성 이름으로 성별을 알 수 없다)
+     */
+    private fun openDeviceVoice(engine: String?) {
+        tts = TextToSpeech(context, { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.KOREAN
+                ttsReady = true
+            } else if (engine != null) {
+                tts?.shutdown()
+                openDeviceVoice(null)
+            }
+        }, engine)
+    }
+
+    /**
+     * 기기 음성을 이 인물에 맞춘다 (서버 인물 음성이 안 될 때도 인물마다 다르게 들리도록).
+     *  - 목소리: 기기에 있는 한국어 음성 가운데 남성/여성을 고르고, 같은 성별이 여럿이면 인물마다 다른 것
+     *  - 높낮이 · 빠르기: 인물 종류(임금은 낮고 느리게, 장수는 낮고 힘차게, 여인은 높게) + 나이(노년은 더 낮고 느리게) + 인물별 차이
+     */
+    private fun applyDeviceVoice(engine: TextToSpeech) {
+        val f = _uiState.value.figure?.figure ?: return
+        val seed = (f.id.hashCode() and Int.MAX_VALUE)
+        val female = f.style == "lady"
+
+        runCatching {
+            val korean = engine.voices.orEmpty()
+                .filter { it.locale.language == "ko" && !it.features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) }
+                .sortedBy { it.name }
+            // 구글 음성 이름: ko-kr-x-ism · kob = 여성, koc · kod = 남성 (다른 엔진은 이름으로 알 수 없어 그대로 둔다)
+            val wanted = korean.filter { v -> (if (female) FEMALE_VOICES else MALE_VOICES).any { v.name.contains(it, ignoreCase = true) } }
+            wanted.takeIf { it.isNotEmpty() }?.let { engine.voice = it[seed % it.size] }
+        }
+
+        val (basePitch, baseRate) = when (f.style) {
+            "king" -> 0.80f to 0.88f
+            "general" -> 0.78f to 0.98f
+            "lady" -> 1.10f to 0.95f
+            "guide" -> 1.00f to 1.00f
+            else -> 0.90f to 0.92f
+        }
+        val born = Regex("\\d{4}").find(f.years)?.value?.toIntOrNull()
+        val age = born?.let { b -> f.died?.let { it - b } }
+        val old = age != null && age >= OLD_AGE
+        // 인물별로 조금씩 다르게 (-0.04 ~ +0.04)
+        val jitter = ((seed % 9) - 4) / 100f
+        engine.setPitch((basePitch + jitter - if (old) 0.06f else 0f).coerceIn(0.6f, 1.3f))
+        engine.setSpeechRate((baseRate - if (old) 0.06f else 0f).coerceIn(0.7f, 1.1f))
     }
 
     private suspend fun revealByTime(text: String, ms: Long) {
@@ -323,13 +394,46 @@ class VoiceViewModel @Inject constructor(
     }
 
     /** 웹앱과 같은 첫인사 */
-    private fun greeting(nf: NearbyFigure): String {
+    /** 그때까지의 대화 + 인물이 먼저 건넨 인사 + 그 뒤의 대화 */
+    private fun withHello(list: List<ChatMessage>): List<ChatMessage> {
+        val h = hello ?: return list
+        val at = helloAfter.coerceAtMost(list.size)
+        return list.take(at) + h + list.drop(at)
+    }
+
+    /**
+     * 인물이 먼저 건네는 말 — 유적 현장([AT_SITE_M] 안)이면 그 자리를 짚고, 전에 나눈 대화가 있으면 다시 반긴다.
+     * 말씨는 인물 종류(임금 · 장수 · 여인 · 선비 · 해설사)를 따른다.
+     */
+    private fun greeting(nf: NearbyFigure, returning: Boolean): String {
         val site = nf.site.name
+        val here = nf.distanceM in 0f..AT_SITE_M
         return when (nf.figure.style) {
-            "guide" -> "어서 오세요. 저는 ${josa(site, "을", "를")} 안내하는 해설사입니다. 궁금한 것을 편하게 물어보세요."
-            "lady" -> "어서 오세요. ${site}에서 뵙게 되어 반갑습니다."
-            "king" -> "그대가 ${josa(site, "을", "를")} 찾아왔구나. 무엇이 궁금한고?"
-            else -> "어서 오시게. ${site}에는 들러보셨는가?"
+            "guide" -> when {
+                returning -> "다시 오셨네요. 지난번 이야기에 이어 ${site}의 무엇이 더 궁금하세요?"
+                here -> "${site}에 잘 오셨어요. 저는 이곳을 안내하는 해설사입니다. 지금 서 계신 곳에 얽힌 이야기부터 들려드릴까요?"
+                else -> "어서 오세요. 저는 ${josa(site, "을", "를")} 안내하는 해설사입니다. 궁금한 것을 편하게 물어보세요."
+            }
+            "king" -> when {
+                returning -> "그대가 또 왔구나. 지난번에 나눈 이야기는 잘 새겨 두었느냐? 오늘은 무엇이 궁금한고?"
+                here -> "그대가 ${site}까지 나를 찾아왔구나. 이곳은 과인에게도 뜻깊은 곳이니라. 무엇이 궁금한고?"
+                else -> "그대가 ${josa(site, "을", "를")} 찾아왔구나. 무엇이 궁금한고?"
+            }
+            "general" -> when {
+                returning -> "다시 왔구려. 지난 이야기에 이어 무엇을 묻고 싶소?"
+                here -> "${site}에 잘 왔소. 이곳에 얽힌 일을 들려주겠네. 무엇이 궁금하오?"
+                else -> "어서 오시오. 무엇이든 물어보시오."
+            }
+            "lady" -> when {
+                returning -> "또 뵙는군요. 지난번 이야기에 이어 무엇을 나눠 볼까요?"
+                here -> "${site}에서 뵙게 되어 반갑습니다. 이곳에 깃든 이야기를 들려드릴까요?"
+                else -> "어서 오세요. ${site}에서 뵙게 되어 반갑습니다."
+            }
+            else -> when {
+                returning -> "다시 찾아오셨구려. 지난번 이야기에 이어 무엇이 궁금하오?"
+                here -> "${site}까지 잘 오셨소. 이곳에 얽힌 이야기를 들려드리리다. 무엇이 궁금하시오?"
+                else -> "어서 오시게. ${site}에는 들러보셨는가?"
+            }
         }
     }
 
@@ -347,5 +451,17 @@ class VoiceViewModel @Inject constructor(
     private companion object {
         /** 한국어 음성 대략적인 속도(글자/초) — 기기 음성 자막용 */
         const val CHARS_PER_SEC = 7f
+
+        const val GOOGLE_TTS = "com.google.android.tts"
+
+        /** 기기(구글) 한국어 음성 이름의 성별 */
+        val MALE_VOICES = listOf("koc", "kod")
+        val FEMALE_VOICES = listOf("ism", "kob")
+
+        /** 이 나이 이상 살았으면 노년 목소리로 (더 낮고 느리게) */
+        const val OLD_AGE = 65
+
+        /** 이 거리 안이면 유적 현장에 와 있다고 보고 그 자리를 짚어 인사한다 (지오펜스 도착 반경과 같음) */
+        const val AT_SITE_M = 150f
     }
 }

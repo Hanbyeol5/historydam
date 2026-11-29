@@ -38,7 +38,8 @@ fun VoiceRoute(
     val onMic = { if (hasMic) viewModel.onMic() else micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
 
     if (portrait) {
-        // 챗봇에서 전환한 초상화 대화 — 카메라 없음
+        // 챗봇에서 전환한 초상화 대화 — 카메라 없음, 초상이 바로 보이므로 곧바로 말을 건다
+        LaunchedEffect(Unit) { viewModel.onFigureShown() }
         VoicePortraitScreen(
             state = state,
             onMic = onMic,
@@ -59,6 +60,7 @@ fun VoiceRoute(
             onMute = viewModel::onMute,
             onReset = viewModel::onReset,
             onBack = onBack,
+            onFigureShown = viewModel::onFigureShown,
             modifier = modifier,
         )
     }

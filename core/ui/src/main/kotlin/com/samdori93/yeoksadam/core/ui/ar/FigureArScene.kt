@@ -56,8 +56,10 @@ import kotlin.math.sqrt
 object Figure3dModels {
     /** 앱에 넣어 둘 수 있는 모델 (파일이 assets 에 실제로 있을 때만 쓴다) */
     private val bundled = mapOf(
-        // 조선 후기 성인 남성 평균 키 약 161cm + 관모 → 모델 전체(관모 포함) 1.70m
+        // 조선 후기 성인 남성 평균 키 약 161cm + 관모(갓) → 모델 전체(머리 장식 포함) 1.70m
         "jeong-yakyong" to Model(asset = "models/jeong-yakyong.glb", heightM = 1.70f),
+        "jeongjo" to Model(asset = "models/jeongjo.glb", heightM = 1.70f),
+        "chae-jegong" to Model(asset = "models/chae-jegong.glb", heightM = 1.70f),
     )
 
     /**
