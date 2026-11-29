@@ -1,6 +1,13 @@
 package com.samdori93.yeoksadam.feature.camera.viewmodel
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import java.io.File
 import com.samdori93.yeoksadam.core.domain.repository.RelatedPeopleRepository
 import com.samdori93.yeoksadam.core.domain.usecase.FindRelatedFiguresUseCase
 import androidx.lifecycle.ViewModel
@@ -23,9 +30,11 @@ import javax.inject.Inject
 /**
  * 유물/건물 인식 카메라 ViewModel.
  * 셔터로 촬영 → AI 비전 판별(+국가유산청 보강) → 후보로 보정 가능.
+ * 도감 사진은 국가유산청 공식 사진을 먼저, 없으면 이때 찍은 사진(폰에 저장)을 쓴다.
  */
 @HiltViewModel
 class CameraViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val recognizePhoto: RecognizeHeritagePhotoUseCase,
     private val getHeritageDetail: GetHeritageDetailUseCase,
     private val recordDiscovery: RecordDiscoveryUseCase,
@@ -62,9 +71,11 @@ class CameraViewModel @Inject constructor(
                             errorMessage = null,
                         )
                     }
-                    // 실제 문화재로 확인된 경우에만 역사의 전당(도감)에 기록
+                    // 실제 문화재로 확인된 경우에만 역사의 전당(도감)에 기록 — 공식 사진이 없으면 찍은 사진으로
                     if (data.identification.isHeritage) {
-                        recordDiscovery(toDiscovery(data))
+                        val d = toDiscovery(data)
+                        val photo = if (d.imageUrl == null) runCatching { savePhoto(d.refId, imageJpeg) }.getOrNull() else null
+                        recordDiscovery(if (photo != null) d.copy(imageUrl = photo) else d)
                     }
                     refreshRelatedFigures()
                 }
@@ -123,6 +134,21 @@ class CameraViewModel @Inject constructor(
         }
     }
 
+    /**
+     * 찍은 사진을 도감용으로 폰에 저장 (files/discoveries, 긴 변 [PHOTO_MAX_PX] 로 줄인 JPEG) → Coil 이 읽는 file 주소.
+     * 같은 유물을 다시 찍으면 새 사진으로 바꾼다.
+     */
+    private suspend fun savePhoto(refId: String, jpeg: ByteArray): String = withContext(Dispatchers.IO) {
+        val src = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: error("사진을 읽지 못했어요")
+        val scale = PHOTO_MAX_PX.toFloat() / maxOf(src.width, src.height)
+        val bmp = if (scale < 1f) Bitmap.createScaledBitmap(src, (src.width * scale).toInt(), (src.height * scale).toInt(), true) else src
+        val dir = File(context.filesDir, "discoveries").apply { mkdirs() }
+        val file = File(dir, refId.replace(Regex("[^0-9A-Za-z가-힣_-]"), "_").take(80) + ".jpg")
+        file.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, PHOTO_QUALITY, it) }
+        // 같은 파일 이름이라도 새 사진이 보이도록 주소에 저장 시각을 붙인다 (Coil 캐시)
+        "${file.toURI()}?v=${file.lastModified()}"
+    }
+
     /** 인식 결과를 도감 항목으로 변환(공식 국가유산청 데이터 우선). */
     private fun toDiscovery(data: PhotoRecognition): Discovery {
         val id = data.identification
@@ -158,6 +184,8 @@ class CameraViewModel @Inject constructor(
     }
 
     private companion object {
+        const val PHOTO_MAX_PX = 512
+        const val PHOTO_QUALITY = 85
         val SITE_KEYWORDS = listOf(
             "사적", "명승", "유적", "성곽", "성", "궁", "문", "전", "탑", "사지",
             "능", "묘", "서원", "향교", "건조물", "요지", "고분", "누각", "정자",
