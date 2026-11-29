@@ -43,7 +43,7 @@ class HomeViewModelTest {
             Result.Failure(com.samdori93.yeoksadam.core.common.error.AppError.Unknown())
     }
     private val fakeLocationRepo = object : LocationRepository {
-        override val currentLocation: LatLng? = LatLng(37.28, 127.01)
+        override suspend fun currentLocation(): LatLng = LatLng(37.28, 127.01)
         override fun observeLocation() = flowOf(LatLng(37.28, 127.01))
     }
 
