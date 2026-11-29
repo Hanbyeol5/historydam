@@ -43,6 +43,7 @@ import io.github.sceneview.rememberEngine
 import io.github.sceneview.rememberModelLoader
 import io.github.sceneview.rememberNodes
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
@@ -184,8 +185,8 @@ private class FigurePlacer(
     private var modelNode: ModelNode? = null
     private var trackedFrames = 0
 
-    /** 바닥을 못 찾고 눈높이로 어림해 세웠는지 — 그렇다면 바닥을 찾는 대로 발 높이를 맞춘다 */
-    private var floorEstimated = false
+    /** 세운 뒤 지면 높이를 더 맞출 남은 프레임 — ARCore 가 지면을 다듬는 처음 몇 초 동안 발을 실제 지면에 붙여 간다 */
+    private var refineLeft = 0
 
     /** centerOrigin 이 발을 원점에 맞추려고 잡은 모델 위치 — 바닥 보정은 여기에 더한다 */
     private var basePosition = Position()
@@ -220,7 +221,7 @@ private class FigurePlacer(
         anchorNode = null
         modelNode = null
         trackedFrames = 0
-        floorEstimated = false
+        refineLeft = 0
     }
 
     /** @return (화면 정면 기준 각도 · 오른쪽 +, 거리 m) */
@@ -231,8 +232,15 @@ private class FigurePlacer(
         if (anchorNode == null) place(session, frame, cam, view, placement) ?: return null
 
         val target = anchorNode?.anchor?.pose ?: return null
-        if (floorEstimated) {
-            floorY(session, cam)?.let { y -> modelNode?.position = basePosition + Position(y = y - target.ty()) }
+        if (refineLeft > 0) {
+            refineLeft--
+            // 인물 자리의 지면 → 내가 선 지면 순으로 다시 재서, 발 높이를 조금씩 옮긴다 (한 번에 튀지 않게)
+            ground(session, frame, cam, target.tx(), target.tz())?.let { y ->
+                val node = modelNode ?: return@let
+                val want = y - target.ty()
+                val now = node.position.y - basePosition.y
+                node.position = basePosition + Position(y = now + (want - now) * REFINE_EASE)
+            }
         }
         val dx = target.tx() - cam.tx()
         val dz = target.tz() - cam.tz()
@@ -265,8 +273,9 @@ private class FigurePlacer(
                 floor?.translation ?: if (trackedFrames > FALLBACK_AFTER_FRAMES) toward(cam, 0f, FALLBACK_DIST_M) else return null
             }
         }
-        val onFloorHit = placement is FigurePlacement.InFront && trackedFrames <= FALLBACK_AFTER_FRAMES
-        if (!onFloorHit) floorY(session, cam)?.let { at[1] = it } ?: run { floorEstimated = true }
+        // 발은 실제 지면에 — 인물 자리 바로 아래 지면, 없으면 내가 선 지면, 없으면 눈높이에 맞는 수평면, 그래도 없으면 눈높이로 어림
+        ground(session, frame, cam, at[0], at[2])?.let { at[1] = it }
+        refineLeft = REFINE_FRAMES
 
         val node = ModelNode(
             modelInstance = model.file?.let { path -> modelLoader.createModelInstance(readDirect(File(path))) }
@@ -288,8 +297,27 @@ private class FigurePlacer(
     }
 
     /**
-     * 추적 중인 위쪽 수평면 가운데 발밑 높이(폰 아래 [FLOOR_MIN_BELOW_M]~[FLOOR_MAX_BELOW_M])에서 가장 낮은 면 = 바닥.
-     * 탁자 · 의자 면보다 바닥을 고르려고 가장 낮은 것. 못 찾으면 null
+     * (x, z) 자리의 지면 높이 — 눈높이에서 바로 아래로 광선을 쏴서 처음 닿는 위쪽 수평면.
+     * 인물 자리에서 못 찾으면 내가 선 자리 아래, 그것도 없으면 [floorY]. 못 찾으면 null
+     */
+    private fun ground(session: Session, frame: Frame, cam: Pose, x: Float, z: Float): Float? =
+        groundBelow(frame, cam, x, z) ?: groundBelow(frame, cam, cam.tx(), cam.tz()) ?: floorY(session, cam)
+
+    private fun groundBelow(frame: Frame, cam: Pose, x: Float, z: Float): Float? =
+        runCatching {
+            frame.hitTest(floatArrayOf(x, cam.ty(), z), 0, DOWN, 0).firstNotNullOfOrNull { hit ->
+                val plane = hit.trackable as? Plane ?: return@firstNotNullOfOrNull null
+                val y = hit.hitPose.ty()
+                y.takeIf {
+                    plane.type == Plane.Type.HORIZONTAL_UPWARD_FACING && plane.isPoseInPolygon(hit.hitPose) &&
+                        cam.ty() - y in FLOOR_MIN_BELOW_M..FLOOR_MAX_BELOW_M
+                }
+            }
+        }.getOrNull()
+
+    /**
+     * 추적 중인 위쪽 수평면 가운데, 서 있는 사람의 발밑(폰 높이 - [EYE_HEIGHT_M])에 가장 가까운 면 = 지면.
+     * (가장 낮은 면을 고르면 야외에서 잘못 잡힌 더 낮은 면에 인물이 묻힌다) 못 찾으면 null
      */
     private fun floorY(session: Session, cam: Pose): Float? = session.getAllTrackables(Plane::class.java)
         .asSequence()
@@ -299,7 +327,7 @@ private class FigurePlacer(
         }
         .map { it.centerPose.ty() }
         .filter { cam.ty() - it in FLOOR_MIN_BELOW_M..FLOOR_MAX_BELOW_M }
-        .minOrNull()
+        .minByOrNull { abs(cam.ty() - EYE_HEIGHT_M - it) }
 
     /** 화면 정면을 수평으로 편 방향에서 [deltaDeg](오른쪽 +) 돌린 쪽으로 [dist]m, 높이는 발밑(폰 높이 - 1.45m) */
     private fun toward(cam: Pose, deltaDeg: Float, dist: Float): FloatArray {
@@ -340,6 +368,9 @@ private class FigurePlacer(
         const val EYE_HEIGHT_M = 1.45f
         const val FLOOR_MIN_BELOW_M = 0.5f
         const val FLOOR_MAX_BELOW_M = 2.2f
+        const val REFINE_FRAMES = 240 // 약 8초
+        const val REFINE_EASE = 0.15f
+        val DOWN = floatArrayOf(0f, -1f, 0f)
         const val STEEP_LEN = 0.35f
     }
 }
