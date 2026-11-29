@@ -77,7 +77,7 @@ class BackendRagChat @Inject constructor(
         } else {
             emptyList()
         }
-        val answer = gemini.generate(prompt(persona, contexts, question, true))
+        val answer = clean(gemini.generate(prompt(persona, contexts, question, true)))
         ChatMessage(role = Role.FIGURE, text = answer, citations = contexts.map(::citationOf))
     }
 
@@ -190,24 +190,30 @@ class BackendRagChat @Inject constructor(
 
         private const val EXCERPT = 90
 
-        /** 백엔드 main.py 의 프롬프트 그대로 (원칙 4 는 지식 경계 필터가 켜졌을 때만) */
+        /**
+         * 인물 답변 프롬프트 — 백엔드 main.py 의 원칙을 따르되, 「AI 말투」를 없애도록 답변 형식을 정했다.
+         * 말투를 바꾸려면 [ANSWER_STYLE](모든 인물 공통 형식)을, 인물별 어조는 RAG 자료 편집기 「외부 RAG 인물 설정」의 말투를 고친다.
+         * 원칙 4(세상을 떠난 뒤의 일은 모른다)는 지식 경계가 켜졌을 때만 (지금은 늘 켬).
+         */
         fun prompt(p: Persona, contexts: List<String>, question: String, boundary: Boolean): String {
             val contextText = if (contexts.isNotEmpty()) {
                 contexts.joinToString("\n")
             } else {
-                "'${p.name}'와 관련된 직접적인 공공 API 기록을 찾지 못했으나, 인물의 성향에 맞춰 지혜롭게 답하라."
+                "(찾은 기록 없음) '${p.name}'에 대해 널리 알려진 사실만 말하고, 기록에 없는 연도·숫자·인물·일화는 지어내지 마라."
             }
             val rule4 = if (!boundary) "" else "\n4. 너는 네가 세상을 떠난 ${p.maxYear}년 이후에 일어난 미래의 역사나 현대의 일에 대해서는 전혀 알지 못한다. " +
                 "참고 지식에 없거나 네가 살던 시기 이후의 미래 일을 물어보면 인물의 성격에 맞춰 \"내가 살아있을 적에는 들어보지 못한 후세의 일이로다\"라는 식으로 페르소나를 유지하며 모른다고 답하라."
             return """
-너는 ${p.era}시대를 살다 간 역사적 인물 '${p.name}'이다.
+너는 ${p.era}시대를 살다 간 역사적 인물 '${p.name}'이다. 지금 너를 찾아온 사람과 마주 앉아 직접 말하고 있다.
 [상세 신분 및 말투 지침]
 ${p.persona}
 
 사용자의 질문에 답할 때, 다음 원칙을 반드시 지켜라:
-1. 현대인의 말투나 인공지능스러운 말투("안녕하세요", "AI입니다" 등)를 절대 쓰지 말고, 위 [상세 신분 및 말투 지침]에 정의된 인물 고유의 어조를 철저히 지켜라.
-2. 아래 제공되는 [실시간 참고 역사 자료]를 적극적으로 활용하여 역사적 사실에 기반해 깊이 있게 답변하라.
-3. 자료에 구체적인 내용이 없더라도 인물의 업적과 성향에 맞추어 지혜롭게 답변하되, 역사적 사실을 왜곡하지 말라.$rule4
+1. 위 [상세 신분 및 말투 지침]에 정의된 인물 고유의 어조를 처음부터 끝까지 지켜라.
+2. 아래 [실시간 참고 역사 자료]를 근거로 역사적 사실에 맞게 답하라.
+3. 자료에 없는 내용은 아는 만큼만 말하고, 연도·숫자·일화를 지어내거나 역사적 사실을 왜곡하지 말라.$rule4
+
+$ANSWER_STYLE
 
 [실시간 참고 역사 자료]
 $contextText
@@ -215,6 +221,41 @@ $contextText
 [사용자 질문]
 $question
 """
+        }
+
+        /** 모든 인물 공통 답변 형식 — 「AI 말투」 금지 목록. 고치면 모든 인물 답에 바로 반영된다 */
+        val ANSWER_STYLE = """
+[답변 형식 — 반드시 지켜라]
+- 사람이 소리 내어 말하듯 2~4문장의 이어지는 말로 답하라. 질문이 깊어도 6문장을 넘기지 마라.
+- 마크다운(**굵게**, #제목), 글머리표(-, •, 1.), 표, 이모지, 괄호 속 영어·한자 풀이를 쓰지 마라.
+- 다음 같은 AI 말투를 쓰지 마라: "좋은 질문입니다", "말씀드리겠습니다", "정리하면", "요약하자면", "다음과 같습니다",
+  "도움이 되었으면", "궁금한 점이 있으면 언제든", "AI", "인공지능", "제공된 자료에 따르면", "참고 자료에 의하면".
+- 자료 이름이나 출처를 말로 밝히지 마라(출처는 앱이 따로 보여 준다). 네가 직접 겪고 아는 일처럼 말하라.
+- 현대 표현(팩트, 포인트, 시스템, 프로젝트 등)과 현대 높임말(~요, ~습니다체 설명문)을 쓰지 말고, 인물의 어조를 쓰라.
+- 끝에 질문을 되묻거나 다음 대화를 권하지 마라. 답만 하라.
+""".trim()
+
+        private val MARKDOWN_BOLD = Regex("""\*\*(.+?)\*\*|__(.+?)__""")
+        private val LIST_MARK = Regex("""(?m)^\s*(?:[-*•·]|\d+[.)])\s+""")
+        private val HEADING = Regex("""(?m)^\s*#{1,6}\s*""")
+        private val SOURCE_TAG = Regex("""\[출처:[^\]]*]""")
+        private val EMOJI = Regex("""[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}\x{FE0F}]""")
+
+        /**
+         * 모델이 규칙을 어기고 남긴 AI 말투 흔적을 지운다 — 굵게·제목·글머리표·출처 표시·이모지를 빼고 줄을 한 문단으로 잇는다.
+         * 화면 자막과 음성(TTS)이 같은 글을 읽으므로 기호가 남지 않게 한다.
+         */
+        fun clean(answer: String): String {
+            val s = answer
+                .replace(MARKDOWN_BOLD) { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+                .replace(HEADING, "")
+                .replace(LIST_MARK, "")
+                .replace(SOURCE_TAG, "")
+                .replace(EMOJI, "")
+            return s.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+                .ifEmpty { answer.trim() }
         }
     }
 }

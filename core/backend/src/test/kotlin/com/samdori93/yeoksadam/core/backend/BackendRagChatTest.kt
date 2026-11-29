@@ -73,4 +73,19 @@ class BackendRagChatTest {
         assertEquals("국가기록원 API", c.source)
         assertEquals("훈민정음: 내용", c.excerpt)
     }
+
+    @Test
+    fun `프롬프트에 답변 형식(AI 말투 금지)을 넣는다`() {
+        val p = BackendRagChat.BACKEND_FIGURES.getValue("sejong")
+        val prompt = BackendRagChat.prompt(p, emptyList(), "q", boundary = true)
+        assertTrue(prompt.contains("[답변 형식"))
+        assertTrue(prompt.contains("마크다운"))
+    }
+
+    @Test
+    fun `답에 남은 마크다운·글머리표·출처·이모지를 지우고 한 문단으로 잇는다`() {
+        val raw = "**훈민정음**은 내가 만들었노라 😊\n\n- 백성을 위함이니라\n1. 쉬운 글자이니라 [출처: 국가기록원 API]"
+        assertEquals("훈민정음은 내가 만들었노라 백성을 위함이니라 쉬운 글자이니라", BackendRagChat.clean(raw))
+        assertEquals("그러하노라.", BackendRagChat.clean("그러하노라."))
+    }
 }
