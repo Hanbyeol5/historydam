@@ -13,7 +13,16 @@ data class UserStats(
     val bestScore: Int = 0,
 )
 
-/** 내가 물었던 내용으로 만든 퀴즈 */
+/** 퀴즈 종류 */
+enum class QuizScope(val key: String) {
+    /** 내 질문 퀴즈 — 내가 물었던 대화 + 내 도감 */
+    MINE("mine"),
+
+    /** 통합 퀴즈 — 모든 사용자의 대화 + 모두가 찾아본 도감에서 무작위로 */
+    ALL("all"),
+}
+
+/** 대화 · 도감 기록으로 만든 퀴즈 */
 data class Quiz(
     val id: String,
     val items: List<QuizItem>,
@@ -35,4 +44,29 @@ data class QuizItem(
     val correct: Boolean? get() = if (chosen == null || answer == null) null else chosen == answer
 }
 
-data class QuizRecord(val at: String, val score: Int, val total: Int)
+/** 다 푼 퀴즈 — 문제와 내 답을 그대로 (나의 퀴즈 과정). resolved[i] = 틀렸던 문제를 다시 풀어 맞혔는지 */
+data class QuizRound(
+    val id: String,
+    val scope: QuizScope,
+    /** ISO-8601 (서버 시각) */
+    val finishedAt: String,
+    val items: List<QuizItem>,
+    val score: Int,
+    val resolved: List<Boolean>,
+) {
+    /** 아직 다시 풀어 맞히지 못한 오답 문제 번호 */
+    val wrong: List<Int> get() = items.indices.filter { items[it].correct == false && resolved.getOrNull(it) != true }
+}
+
+/** 진행 중인 퀴즈(종류별)와 다 푼 퀴즈 기록 */
+data class QuizState(
+    val mine: Quiz? = null,
+    val all: Quiz? = null,
+    /** 최근에 푼 것부터 */
+    val rounds: List<QuizRound> = emptyList(),
+) {
+    fun of(scope: QuizScope): Quiz? = if (scope == QuizScope.ALL) all else mine
+}
+
+/** 오답 다시 풀기 결과 */
+data class QuizRetry(val correct: Boolean, val answer: Int, val explanation: String)

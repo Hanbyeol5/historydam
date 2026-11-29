@@ -30,4 +30,8 @@ interface ChatDao {
 
     @Query("SELECT COUNT(DISTINCT figureId) FROM chat_messages")
     fun roomCount(): Flow<Int>
+
+    /** 같은 말이 이미 있는지 (서버 기록을 되살릴 때 겹치지 않게) */
+    @Query("SELECT COUNT(*) FROM chat_messages WHERE figureId = :figureId AND role = :role AND text = :text")
+    suspend fun countSame(figureId: String, role: String, text: String): Int
 }

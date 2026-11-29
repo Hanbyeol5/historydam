@@ -86,6 +86,18 @@ interface WorkerApi {
     @GET("me/context/{figureId}")
     suspend fun meContext(@Path("figureId") figureId: String): StoreContextDto
 
+    /** 서버에 저장된 내 대화 기록 (다른 기기에서 로그인했을 때 되살리기) */
+    @GET("me/chats")
+    suspend fun meChats(): MeChatsDto
+
+    /** 서버에 저장된 내 도감 */
+    @GET("me/discoveries")
+    suspend fun meDiscoveries(): MeDiscoveriesDto
+
+    /** 폰의 도감을 통째로 보낸다 — 서버가 새로 찾은 것만 더한다 (모두의 랜덤 퀴즈 재료) */
+    @POST("me/discoveries")
+    suspend fun putDiscoveries(@Body body: DiscoveriesBody): SavedDto
+
     @GET("me/quiz")
     suspend fun quiz(): QuizStateDto
 
@@ -94,6 +106,10 @@ interface WorkerApi {
 
     @POST("me/quiz/answer")
     suspend fun answerQuiz(@Body body: QuizAnswerBody): QuizAnswerDto
+
+    /** 오답 다시 풀기 — 맞히면 그 문제는 오답 목록에서 빠진다 */
+    @POST("me/quiz/retry")
+    suspend fun retryQuiz(@Body body: QuizRetryBody): QuizRetryDto
 
     @PUT("doc/{fileName}")
     suspend fun putDoc(
@@ -195,8 +211,9 @@ data class LogBody(
 @Serializable
 data class LogDto(val saved: Boolean = false, val learned: Boolean = false)
 
+/** scope: mine = 내 질문 퀴즈, all = 모두의 랜덤 퀴즈 */
 @Serializable
-data class NewQuizBody(val count: Int = 5)
+data class NewQuizBody(val count: Int = 5, val scope: String = "mine")
 
 @Serializable
 data class QuizItemDto(
@@ -219,13 +236,75 @@ data class QuizDto(
 )
 
 @Serializable
-data class QuizHistoryDto(val id: String, val at: String, val score: Int, val total: Int)
+data class QuizHistoryDto(val id: String, val at: String, val score: Int, val total: Int, val scope: String = "mine")
+
+/** current = 내 질문 퀴즈, common = 통합 퀴즈, rounds = 다 푼 퀴즈(문제·내 답) */
+@Serializable
+data class QuizStateDto(
+    val current: QuizDto? = null,
+    val common: QuizDto? = null,
+    val rounds: List<QuizRoundDto> = emptyList(),
+    val history: List<QuizHistoryDto> = emptyList(),
+)
 
 @Serializable
-data class QuizStateDto(val current: QuizDto? = null, val history: List<QuizHistoryDto> = emptyList())
+data class QuizRoundDto(
+    val id: String,
+    val scope: String = "mine",
+    val createdAt: String = "",
+    val finishedAt: String = "",
+    val items: List<QuizItemDto> = emptyList(),
+    val score: Int = 0,
+    val total: Int = 0,
+    val resolved: List<Boolean> = emptyList(),
+)
 
 @Serializable
-data class QuizAnswerBody(val index: Int, val choice: Int)
+data class QuizRetryBody(val roundId: String, val index: Int, val choice: Int)
+
+@Serializable
+data class QuizRetryDto(val correct: Boolean, val answer: Int, val explanation: String = "")
+
+@Serializable
+data class QuizAnswerBody(val index: Int, val choice: Int, val scope: String = "mine")
+
+@Serializable
+data class ChatLineDto(val q: String, val a: String, val mode: String = "", val grounded: Boolean = false, val at: String = "")
+
+@Serializable
+data class FigureChatsDto(val name: String = "", val messages: List<ChatLineDto> = emptyList())
+
+@Serializable
+data class MeChatsDto(val figures: Map<String, FigureChatsDto> = emptyMap())
+
+@Serializable
+data class DiscoveryDto(
+    val type: String,
+    val refId: String,
+    val name: String,
+    val subtitle: String = "",
+    val description: String = "",
+    val at: String = "",
+)
+
+@Serializable
+data class MeDiscoveriesDto(val items: List<DiscoveryDto> = emptyList())
+
+@Serializable
+data class DiscoveryUpDto(
+    val type: String,
+    val refId: String,
+    val name: String,
+    val subtitle: String = "",
+    val description: String = "",
+    val discoveredAt: Long? = null,
+)
+
+@Serializable
+data class DiscoveriesBody(val items: List<DiscoveryUpDto>)
+
+@Serializable
+data class SavedDto(val saved: Int = 0)
 
 @Serializable
 data class QuizAnswerDto(val correct: Boolean, val answer: Int, val explanation: String = "", val quiz: QuizDto)

@@ -1,7 +1,9 @@
 package com.samdori93.yeoksadam.core.domain.repository
 
 import com.samdori93.yeoksadam.core.domain.model.Quiz
-import com.samdori93.yeoksadam.core.domain.model.QuizRecord
+import com.samdori93.yeoksadam.core.domain.model.QuizRetry
+import com.samdori93.yeoksadam.core.domain.model.QuizScope
+import com.samdori93.yeoksadam.core.domain.model.QuizState
 import com.samdori93.yeoksadam.core.domain.model.StoreContext
 import com.samdori93.yeoksadam.core.domain.model.UserAccount
 import com.samdori93.yeoksadam.core.domain.model.UserStats
@@ -29,7 +31,11 @@ interface AccountRepository {
     suspend fun learnedContext(figureId: String): List<StoreContext>
 
     // ---------- 퀴즈 ----------
-    suspend fun currentQuiz(): kotlin.Result<Pair<Quiz?, List<QuizRecord>>>
-    suspend fun newQuiz(count: Int = 5): kotlin.Result<Quiz>
-    suspend fun answer(index: Int, choice: Int): kotlin.Result<Quiz>
+    /** 진행 중인 퀴즈(종류별)와 다 푼 퀴즈 기록 — 서버에 저장되어 다른 기기에서도 이어진다 */
+    suspend fun quizState(): kotlin.Result<QuizState>
+    suspend fun newQuiz(scope: QuizScope, count: Int = 5): kotlin.Result<Quiz>
+    suspend fun answer(scope: QuizScope, index: Int, choice: Int): kotlin.Result<Quiz>
+
+    /** 다 푼 퀴즈의 틀린 문제를 다시 푼다 (맞히면 오답 목록에서 빠진다) */
+    suspend fun retry(roundId: String, index: Int, choice: Int): kotlin.Result<QuizRetry>
 }

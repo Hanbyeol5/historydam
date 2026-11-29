@@ -50,8 +50,6 @@ import androidx.lifecycle.viewModelScope
 import com.samdori93.yeoksadam.core.designsystem.component.MonoMedallion
 import com.samdori93.yeoksadam.core.designsystem.theme.DancheongColors
 import com.samdori93.yeoksadam.core.designsystem.theme.NanumMyeongjo
-import com.samdori93.yeoksadam.core.domain.model.Quiz
-import com.samdori93.yeoksadam.core.domain.model.QuizRecord
 import com.samdori93.yeoksadam.core.domain.model.UserAccount
 import com.samdori93.yeoksadam.core.domain.model.UserStats
 import com.samdori93.yeoksadam.core.domain.repository.AccountRepository
@@ -62,7 +60,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-/** 내 계정 — 회원가입·로그인, 서버에 저장된 기록 요약, 내 질문 퀴즈. */
+/** 내 계정 — 회원가입·로그인, 서버에 저장된 기록 요약, 역사 퀴즈 열기([QuizDialog]). */
 @HiltViewModel
 class AccountViewModel @Inject constructor(
     private val repo: AccountRepository,
@@ -75,12 +73,6 @@ class AccountViewModel @Inject constructor(
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
-
-    // 퀴즈
-    private val _quiz = MutableStateFlow<Quiz?>(null)
-    val quiz: StateFlow<Quiz?> = _quiz.asStateFlow()
-    private val _history = MutableStateFlow<List<QuizRecord>>(emptyList())
-    val history: StateFlow<List<QuizRecord>> = _history.asStateFlow()
 
     fun refresh() {
         viewModelScope.launch { _stats.value = repo.stats() }
@@ -103,43 +95,11 @@ class AccountViewModel @Inject constructor(
         viewModelScope.launch {
             repo.logout()
             _stats.value = null
-            _quiz.value = null
         }
     }
 
     fun clearError() {
         _error.value = null
-    }
-
-    fun loadQuiz() {
-        viewModelScope.launch {
-            _error.value = null
-            repo.currentQuiz().onSuccess { (q, h) ->
-                _quiz.value = q
-                _history.value = h
-            }.onFailure { _error.value = it.message }
-        }
-    }
-
-    fun newQuiz() {
-        viewModelScope.launch {
-            _busy.value = true
-            _error.value = null
-            repo.newQuiz(5).onSuccess { _quiz.value = it }.onFailure { _error.value = it.message }
-            _busy.value = false
-        }
-    }
-
-    fun answer(index: Int, choice: Int) {
-        viewModelScope.launch {
-            repo.answer(index, choice).onSuccess {
-                _quiz.value = it
-                if (it.finished) {
-                    refresh()
-                    loadQuiz()
-                }
-            }.onFailure { _error.value = it.message }
-        }
     }
 }
 
@@ -190,14 +150,14 @@ fun AccountCard(discoveryCount: Int, figureCount: Int, modifier: Modifier = Modi
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PrimaryButton("📝 내 질문 퀴즈", Modifier.weight(1f)) { showQuiz = true }
+                PrimaryButton("📝 역사 퀴즈", Modifier.weight(1f)) { showQuiz = true }
                 OutlineButton("로그아웃") { viewModel.logout() }
             }
         }
     }
 
     if (showAuth) AuthDialog(viewModel, onClose = { showAuth = false })
-    if (showQuiz) QuizDialog(viewModel, onClose = { showQuiz = false })
+    if (showQuiz) QuizDialog(onClose = { showQuiz = false })
 }
 
 @Composable
@@ -212,7 +172,7 @@ private fun StatBox(label: String, value: String, modifier: Modifier = Modifier)
 }
 
 @Composable
-private fun PrimaryButton(label: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+internal fun PrimaryButton(label: String, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
     Box(
         modifier = modifier
             .background(if (enabled) DancheongColors.Jujak else DancheongColors.MeokSoft.copy(alpha = 0.4f), RoundedCornerShape(22.dp))
@@ -238,7 +198,7 @@ private fun OutlineButton(label: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun FullDialog(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
+internal fun FullDialog(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Column(
             modifier = Modifier
@@ -304,74 +264,6 @@ private fun AuthDialog(viewModel: AccountViewModel, onClose: () -> Unit) {
 }
 
 @Composable
-private fun QuizDialog(viewModel: AccountViewModel, onClose: () -> Unit) {
-    val quiz by viewModel.quiz.collectAsStateWithLifecycle()
-    val history by viewModel.history.collectAsStateWithLifecycle()
-    val busy by viewModel.busy.collectAsStateWithLifecycle()
-    val error by viewModel.error.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) { viewModel.loadQuiz() }
-
-    FullDialog("내 질문 퀴즈", onClose) {
-        Text(
-            "인물과 나눈 대화에서 내가 물었던 내용으로 4지선다 문제를 만들어요. 보기를 누르면 바로 채점하고 해설을 보여 줘요.",
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
-            color = DancheongColors.MeokSoft,
-        )
-        val q = quiz
-        if (q == null || q.finished) {
-            q?.let { Text("지난 퀴즈 ${it.score} / ${it.items.size} 정답", fontFamily = NanumMyeongjo, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = DancheongColors.Jujak) }
-            PrimaryButton(if (busy) "퀴즈를 만드는 중… (10~20초)" else "새 퀴즈 만들기 (5문제)", enabled = !busy) { viewModel.newQuiz() }
-        }
-        error?.let { Text(it, fontSize = 12.5.sp, color = DancheongColors.Jujak) }
-        q?.let { cur ->
-            Text("${cur.answered} / ${cur.items.size} 문제 · 맞힌 문제 ${cur.score}", fontSize = 12.sp, color = DancheongColors.CheongnokDeep, fontWeight = FontWeight.SemiBold)
-            cur.items.forEachIndexed { i, item ->
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(DancheongColors.HanjiCard, RoundedCornerShape(14.dp))
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text("${i + 1}. ${item.question}", fontFamily = NanumMyeongjo, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = DancheongColors.Meok)
-                    if (item.figureName.isNotBlank()) Text("${withGwa(item.figureName)}의 대화에서", fontSize = 11.sp, color = DancheongColors.MeokSoft)
-                    item.choices.forEachIndexed { c, choice ->
-                        val answered = item.chosen != null
-                        val isAnswer = item.answer == c
-                        val isChosen = item.chosen == c
-                        val bg = when {
-                            answered && isAnswer -> DancheongColors.CheongnokDeep.copy(alpha = 0.15f)
-                            answered && isChosen -> DancheongColors.Jujak.copy(alpha = 0.12f)
-                            else -> DancheongColors.Hanji
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(bg, RoundedCornerShape(10.dp))
-                                .border(1.dp, DancheongColors.Meok.copy(alpha = 0.08f), RoundedCornerShape(10.dp))
-                                .clickable(enabled = !answered) { viewModel.answer(i, c) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Text("${"①②③④"[c]} $choice", fontSize = 13.5.sp, color = DancheongColors.Meok, modifier = Modifier.weight(1f))
-                            if (answered && isAnswer) Text("정답", fontSize = 12.sp, color = DancheongColors.CheongnokDeep, fontWeight = FontWeight.Bold)
-                            else if (answered && isChosen) Text("오답", fontSize = 12.sp, color = DancheongColors.Jujak, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    item.explanation?.let { Text("💡 $it", fontSize = 12.sp, lineHeight = 17.sp, color = DancheongColors.MeokSoft) }
-                }
-            }
-        }
-        if (history.isNotEmpty()) {
-            Text("지난 기록", fontFamily = NanumMyeongjo, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = DancheongColors.Meok)
-            history.takeLast(5).reversed().forEach { h ->
-                Text("${h.at.take(10)} · ${h.score} / ${h.total}", fontSize = 12.sp, color = DancheongColors.MeokSoft)
-            }
-        }
-    }
-}
-
-@Composable
 private fun InputField(label: String, value: String, placeholder: String, password: Boolean = false, onChange: (String) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(label, fontSize = 12.sp, color = DancheongColors.MeokSoft)
@@ -397,11 +289,4 @@ private fun InputField(label: String, value: String, placeholder: String, passwo
             )
         }
     }
-}
-
-/** 받침에 맞는 「과/와」 (정조와 · 세종대왕과) */
-private fun withGwa(word: String): String {
-    val c = word.trimEnd().lastOrNull() ?: return word
-    val hasBatchim = c in '가'..'힣' && (c - '가') % 28 != 0
-    return word + if (hasBatchim) "과" else "와"
 }
