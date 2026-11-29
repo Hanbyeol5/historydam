@@ -15,6 +15,13 @@ interface ChatDao {
     @Insert
     suspend fun insertMessage(message: ChatMessageEntity)
 
+    @Insert
+    suspend fun insertAll(messages: List<ChatMessageEntity>)
+
+    /** 모든 대화 (계정을 바꿀 때 보관용) */
+    @Query("SELECT * FROM chat_messages ORDER BY timestamp ASC, id ASC")
+    suspend fun all(): List<ChatMessageEntity>
+
     @Query("DELETE FROM chat_messages WHERE figureId = :figureId")
     suspend fun clearHistory(figureId: String)
 

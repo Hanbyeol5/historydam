@@ -1,5 +1,6 @@
 package com.samdori93.yeoksadam.core.data.repository
 
+import android.content.Context
 import com.samdori93.yeoksadam.core.database.dao.ChatDao
 import com.samdori93.yeoksadam.core.database.entity.ChatMessageEntity
 import com.samdori93.yeoksadam.core.datastore.AuthStore
@@ -31,10 +32,13 @@ import com.samdori93.yeoksadam.core.network.worker.QuizRetryBody
 import com.samdori93.yeoksadam.core.network.worker.QuizRoundDto
 import com.samdori93.yeoksadam.core.network.worker.SignupBody
 import com.samdori93.yeoksadam.core.network.worker.WorkerApi
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,7 +47,10 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import retrofit2.HttpException
+import java.io.File
 import java.io.IOException
 import java.time.Instant
 import javax.inject.Inject
@@ -55,9 +62,15 @@ import javax.inject.Singleton
  *
  * 다른 기기에서 같은 계정으로 로그인해도 이어지도록, 로그인할 때(와 로그인한 채 앱을 켤 때) 서버의 대화 기록과
  * 도감을 폰(Room · DataStore)에 되살리고, 폰의 도감은 바뀔 때마다 서버에 올린다(모두의 랜덤 퀴즈 재료).
+ *
+ * 폰의 대화 · 도감은 「지금 로그인한 계정」의 것만 둔다 — 로그인 · 로그아웃할 때 먼저 비워서
+ * 다른 계정(또는 로그인 전 손님)의 기록이 보이거나 새 계정의 서버로 올라가지 않게 한다.
+ * 로그아웃할 때는 그 계정의 기록을 폰에 따로 보관해 두었다가(files/accounts/<아이디>.json),
+ * 같은 계정으로 다시 로그인하면 그대로(출처까지) 꺼내 온다. 그 뒤 서버 기록으로 빠진 것을 채운다.
  */
 @Singleton
 class AccountRepositoryImpl @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val api: WorkerApi,
     private val store: AuthStore,
     private val chatDao: ChatDao,
@@ -67,6 +80,8 @@ class AccountRepositoryImpl @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _account = MutableStateFlow<UserAccount?>(null)
     override val account: StateFlow<UserAccount?> = _account.asStateFlow()
+    private val _switched = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    override val switched: SharedFlow<Unit> = _switched
 
     init {
         scope.launch {
@@ -147,18 +162,80 @@ class AccountRepositoryImpl @Inject constructor(
         return Regex("\"error\"\\s*:\\s*\"([^\"]+)\"").find(raw)?.groupValues?.get(1) ?: "서버 오류 ${e.code()}"
     }
 
-    /** 세션이 만료됐으면 로그아웃 상태로 */
+    /** 로그아웃(세션 만료 포함) — 그 계정의 기록을 보관한 뒤, 계정을 비우고 폰의 대화 · 도감도 비운다 */
     private suspend fun expire() {
+        val was = _account.value
+        if (was != null) runCatching { keep(was.id) }
         AuthToken.value = null
         _account.value = null
         store.clear()
+        if (was != null) clearLocal()
     }
 
+    /**
+     * 로그인 — 폰에 남은 기록(다른 계정 · 손님)을 먼저 비우고 계정을 바꾼다.
+     * (계정을 먼저 바꾸면 남은 도감이 새 계정의 서버로 올라간다) 그다음 이 계정의 서버 기록을 되살린다.
+     */
     private suspend fun signedIn(r: AuthDto): UserAccount {
+        clearLocal()
         store.save(AuthStore.Session(r.token, r.user.id, r.user.name))
         AuthToken.value = r.token
+        // 이 폰에 보관해 둔 이 계정의 기록을 먼저 꺼내고 (계정을 바꾸기 전에 — 도감이 다시 올라가도 서버가 겹친 것은 뺀다)
+        runCatching { bringBack(r.user.id) }
+        val user = UserAccount(r.user.id, r.user.name).also { _account.value = it }
         scope.launch { restore() }
-        return UserAccount(r.user.id, r.user.name).also { _account.value = it }
+        return user
+    }
+
+    @Serializable
+    private data class Kept(val chats: List<KeptChat> = emptyList(), val discoveries: List<KeptFound> = emptyList())
+
+    @Serializable
+    private data class KeptChat(val figureId: String, val role: String, val text: String, val citationsJson: String = "", val timestamp: Long = 0)
+
+    @Serializable
+    private data class KeptFound(
+        val type: String,
+        val refId: String,
+        val name: String,
+        val subtitle: String = "",
+        val description: String = "",
+        val imageUrl: String? = null,
+        val discoveredAt: Long = 0,
+    )
+
+    private val keptJson = Json { ignoreUnknownKeys = true }
+
+    private fun keptFile(id: String) = File(File(context.filesDir, "accounts").apply { mkdirs() }, "${id.filter { it.isLetterOrDigit() || it == '_' }}.json")
+
+    /** 이 계정의 폰 기록(대화 · 도감)을 따로 보관 */
+    private suspend fun keep(id: String) = withContext(Dispatchers.IO) {
+        val kept = Kept(
+            chats = chatDao.all().map { KeptChat(it.figureId, it.role, it.text, it.citationsJson, it.timestamp) },
+            discoveries = discoveries.observeDiscoveries().first().map {
+                KeptFound(it.type.name, it.refId, it.name, it.subtitle, it.description, it.imageUrl, it.discoveredAt)
+            },
+        )
+        keptFile(id).writeText(keptJson.encodeToString(Kept.serializer(), kept))
+    }
+
+    /** 보관해 둔 이 계정의 기록을 폰에 다시 넣는다 */
+    private suspend fun bringBack(id: String) = withContext(Dispatchers.IO) {
+        val f = keptFile(id)
+        if (!f.exists()) return@withContext
+        val kept = keptJson.decodeFromString(Kept.serializer(), f.readText())
+        chatDao.insertAll(kept.chats.map { ChatMessageEntity(figureId = it.figureId, role = it.role, text = it.text, citationsJson = it.citationsJson, timestamp = it.timestamp) })
+        kept.discoveries.forEach { d ->
+            val type = runCatching { DiscoveryType.valueOf(d.type) }.getOrNull() ?: return@forEach
+            discoveries.record(Discovery(type, d.refId, d.name, d.subtitle, d.description, d.imageUrl, d.discoveredAt))
+        }
+    }
+
+    /** 폰의 대화 기록 · 도감을 비우고, 계정이 바뀌었다고 알린다 */
+    private suspend fun clearLocal() {
+        chatDao.clearAll()
+        discoveries.clear()
+        _switched.tryEmit(Unit)
     }
 
     override suspend fun signup(id: String, password: String, name: String) =

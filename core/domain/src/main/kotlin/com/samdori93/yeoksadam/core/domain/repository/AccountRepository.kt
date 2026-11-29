@@ -7,6 +7,7 @@ import com.samdori93.yeoksadam.core.domain.model.QuizState
 import com.samdori93.yeoksadam.core.domain.model.StoreContext
 import com.samdori93.yeoksadam.core.domain.model.UserAccount
 import com.samdori93.yeoksadam.core.domain.model.UserStats
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -17,6 +18,12 @@ import kotlinx.coroutines.flow.StateFlow
 interface AccountRepository {
     /** 로그인한 사용자 (없으면 null) */
     val account: StateFlow<UserAccount?>
+
+    /**
+     * 로그인 · 로그아웃으로 계정이 바뀌었다 — 폰의 대화 · 도감은 이미 비웠다(로그인이면 그 계정의 서버 기록을 되살리는 중).
+     * 앱은 이때 위치 알림 목록처럼 이 저장소 밖에 있는 사용자 기록도 비운다.
+     */
+    val switched: SharedFlow<Unit>
 
     suspend fun signup(id: String, password: String, name: String): kotlin.Result<UserAccount>
     suspend fun login(id: String, password: String): kotlin.Result<UserAccount>

@@ -52,6 +52,10 @@ class DiscoveryRepositoryImpl @Inject constructor(
         store.setDiscoveriesJson(encode(remaining))
     }
 
+    override suspend fun clear() = withContext(dispatchers.io) {
+        store.setDiscoveriesJson("")
+    }
+
     private fun decode(raw: String): List<Discovery> =
         if (raw.isBlank()) {
             emptyList()

@@ -13,4 +13,7 @@ interface DiscoveryRepository {
 
     /** 발견 항목 삭제(type+refId 기준). */
     suspend fun delete(discovery: Discovery)
+
+    /** 폰의 도감을 모두 비운다 (계정이 바뀔 때 — 서버의 기록은 그대로). */
+    suspend fun clear()
 }

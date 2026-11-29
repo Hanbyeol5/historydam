@@ -29,6 +29,13 @@ object NotificationStore {
         _events.value = runCatching { Json.decodeFromString<List<Event>>(raw) }.getOrDefault(emptyList())
     }
 
+    /** 받은 알림을 모두 지운다 (로그인 · 로그아웃으로 계정이 바뀔 때) */
+    fun clear(context: Context) {
+        loaded = true
+        _events.value = emptyList()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()
+    }
+
     fun add(context: Context, event: Event) {
         load(context)
         val next = (listOf(event) + _events.value).take(MAX)
