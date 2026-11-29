@@ -8,10 +8,14 @@ import com.samdori93.yeoksadam.core.database.entity.ChatMessageEntity
 import com.samdori93.yeoksadam.core.domain.model.ChatMessage
 import com.samdori93.yeoksadam.core.domain.model.ChatMode
 import com.samdori93.yeoksadam.core.domain.model.Citation
+import com.samdori93.yeoksadam.core.domain.model.Discovery
+import com.samdori93.yeoksadam.core.domain.model.DiscoveryType
+import com.samdori93.yeoksadam.core.domain.model.Figure
 import com.samdori93.yeoksadam.core.domain.model.Role
 import com.samdori93.yeoksadam.core.domain.repository.AccountRepository
 import com.samdori93.yeoksadam.core.domain.repository.CatalogRepository
 import com.samdori93.yeoksadam.core.domain.repository.ChatRepository
+import com.samdori93.yeoksadam.core.domain.repository.DiscoveryRepository
 import com.samdori93.yeoksadam.core.domain.repository.SettingsRepository
 import com.samdori93.yeoksadam.core.network.worker.ExternalBody
 import com.samdori93.yeoksadam.core.network.worker.SharedCacheUpBody
@@ -41,6 +45,7 @@ class ChatRepositoryImpl @Inject constructor(
     private val backendRag: BackendRagChat,
     private val account: AccountRepository,
     private val catalog: CatalogRepository,
+    private val discoveries: DiscoveryRepository,
     private val json: Json,
 ) : ChatRepository {
 
@@ -113,6 +118,8 @@ class ChatRepositoryImpl @Inject constructor(
                     )
                 }
             }
+            // 대화를 나눈 인물은 역사의 전당 도감에 (챗봇 · 음성 · AR 대화 모두)
+            figure?.let { runCatching { recordMet(it) } }
         }
         emit(reply)
     }
@@ -156,7 +163,23 @@ class ChatRepositoryImpl @Inject constructor(
         }
         return pairs
     }
+    /** 처음 대화한 인물이면 도감에 기록 — 이미 있으면(인물 시트에서 만났으면) 그 기록을 그대로 둔다 */
+    private suspend fun recordMet(f: Figure) {
+        if (discoveries.observeDiscoveries().first().any { it.type == DiscoveryType.FIGURE && it.refId == f.id }) return
+        discoveries.record(
+            Discovery(
+                type = DiscoveryType.FIGURE,
+                refId = f.id,
+                name = f.name,
+                subtitle = listOf(f.title, f.years).filter { it.isNotBlank() }.joinToString(" · "),
+                description = "${f.bio} — 직접 대화를 나눈 역사 인물입니다.".trimStart(' ', '—'),
+                imageUrl = f.portraitUrl.ifBlank { null },
+                discoveredAt = System.currentTimeMillis(),
+            ),
+        )
+    }
 
+    /** 외부 RAG 서버 — historydam 새 주소 /v1/chat 을 먼저, 없으면(404·405) 예전 /chat */
     private suspend fun external(base: String, figureId: String, question: String): ChatMessage {
         check(base.startsWith("https://") || base.startsWith("http://")) { "메뉴 설정에서 외부 RAG 서버 주소를 입력해 주세요." }
         val body = ExternalBody(figureId = figureId.removePrefix("fig_").replace('-', '_'), question = question)
