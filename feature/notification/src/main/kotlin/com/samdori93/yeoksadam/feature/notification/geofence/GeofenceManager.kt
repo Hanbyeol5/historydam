@@ -13,23 +13,61 @@ import com.google.android.gms.location.GeofencingRequest
 import com.google.android.gms.location.LocationServices
 
 /**
- * 유적지 지오펜스 등록 (CLAUDE.md §10) — 앱이 닫혀 있어도 유적에 들어서면 알림.
- * 안드로이드는 앱당 100곳까지라, 인물 유적 + 지금 위치에서 가까운 유적을 골라 등록한다.
+ * 유적지 지오펜스 등록 (CLAUDE.md §10) — 앱이 닫혀 있어도 유적 가까이 오면 알림.
+ *  - [Kind.NEAR] 500m 안에 들어서면 「○○ 근처예요」
+ *  - [Kind.HERE] 100m 안에 들어서면 그 유적의 인물(여럿이면 무작위 1명)이 말을 거는 알림
+ * 안드로이드는 앱당 100곳까지라, 지금 위치에서 가까운 유적부터 골라 등록한다.
  */
 object GeofenceManager {
 
-    /** @param figure 이 유적에서 만날 수 있는 인물 (없으면 null) */
-    data class Site(val id: String, val name: String, val lat: Double, val lng: Double, val figure: String? = null, val radiusM: Float = 150f)
+    enum class Kind(val code: String, val radiusM: Float) {
+        NEAR("N", 500f),
+        HERE("H", 100f),
+    }
+
+    /** 유적에서 만날 수 있는 인물 — 말투를 고르려고 종류(임금 · 선비 · 장수 · 여인)를 함께 둔다 */
+    data class Person(val name: String, val style: String)
+
+    data class Site(val id: String, val name: String, val lat: Double, val lng: Double, val people: List<Person> = emptyList())
+
+    /** 등록할 지오펜스 하나 (유적 · 반경 종류) */
+    data class Fence(val kind: Kind, val site: Site)
 
     const val MAX_FENCES = 95
     private const val SEP = "\u001F"
+    private const val PERSON_SEP = ";"
+    private const val STYLE_SEP = "^"
+    private const val MAX_ID = 100
 
-    /** 지오펜스 id 에 유적 정보를 담는다 (수신기가 DB 없이 알림 문구를 만든다) */
-    fun requestId(site: Site) = listOf(site.id, site.name, site.figure.orEmpty()).joinToString(SEP).take(100)
+    private val STYLE_CODE = mapOf("king" to "k", "scholar" to "s", "general" to "g", "lady" to "l")
 
-    fun parse(requestId: String): Triple<String, String, String?> {
+    /** 지오펜스 id 에 유적 · 인물 정보를 담는다 (수신기가 DB 없이 알림 문구를 만든다). 길면 인물을 뒤에서부터 덜어 낸다 */
+    fun requestId(fence: Fence): String {
+        val s = fence.site
+        var people = s.people
+        while (true) {
+            val packed = people.joinToString(PERSON_SEP) { it.name + STYLE_SEP + (STYLE_CODE[it.style] ?: "s") }
+            val id = listOf(fence.kind.code, s.id, s.name, packed).joinToString(SEP)
+            if (id.length <= MAX_ID || people.isEmpty()) return id.take(MAX_ID)
+            people = people.dropLast(1)
+        }
+    }
+
+    /** [requestId] 를 되읽는다 — 예전 형식(유적 id · 이름 · 인물 이름)은 500m 알림으로 본다 */
+    fun parse(requestId: String): Fence {
         val p = requestId.split(SEP)
-        return Triple(p.getOrElse(0) { "" }, p.getOrElse(1) { "유적지" }, p.getOrNull(2)?.ifBlank { null })
+        val kind = Kind.entries.firstOrNull { it.code == p.getOrNull(0) }
+        val (id, name, packed) = if (kind != null) {
+            Triple(p.getOrElse(1) { "" }, p.getOrElse(2) { "유적지" }, p.getOrNull(3).orEmpty())
+        } else {
+            Triple(p.getOrElse(0) { "" }, p.getOrElse(1) { "유적지" }, p.getOrNull(2).orEmpty())
+        }
+        val people = packed.split(PERSON_SEP).filter { it.isNotBlank() }.map { token ->
+            val name = token.substringBefore(STYLE_SEP)
+            val code = token.substringAfter(STYLE_SEP, "s")
+            Person(name, STYLE_CODE.entries.firstOrNull { it.value == code }?.key ?: "scholar")
+        }
+        return Fence(kind ?: Kind.NEAR, Site(id, name, 0.0, 0.0, people))
     }
 
     private fun pendingIntent(context: Context): PendingIntent {
@@ -52,16 +90,16 @@ object GeofenceManager {
 
     /** 기존 지오펜스를 지우고 다시 등록. 권한이 없으면 false. */
     @SuppressLint("MissingPermission")
-    fun register(context: Context, sites: List<Site>, onResult: (Boolean) -> Unit = {}) {
-        if (!hasLocationPermission(context) || sites.isEmpty()) {
+    fun register(context: Context, fences: List<Fence>, onResult: (Boolean) -> Unit = {}) {
+        if (!hasLocationPermission(context) || fences.isEmpty()) {
             onResult(false)
             return
         }
         val client = LocationServices.getGeofencingClient(context)
-        val geofences = sites.take(MAX_FENCES).map { site ->
+        val geofences = fences.take(MAX_FENCES).map { f ->
             Geofence.Builder()
-                .setRequestId(requestId(site))
-                .setCircularRegion(site.lat, site.lng, site.radiusM)
+                .setRequestId(requestId(f))
+                .setCircularRegion(f.site.lat, f.site.lng, f.kind.radiusM)
                 .setExpirationDuration(Geofence.NEVER_EXPIRE)
                 .setTransitionTypes(Geofence.GEOFENCE_TRANSITION_ENTER)
                 .build()
