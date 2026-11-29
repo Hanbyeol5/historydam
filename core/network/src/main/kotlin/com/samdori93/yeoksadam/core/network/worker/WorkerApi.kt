@@ -10,6 +10,7 @@ import retrofit2.http.Header
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
+import retrofit2.http.Query
 import retrofit2.http.Streaming
 import retrofit2.http.Url
 
@@ -66,6 +67,13 @@ interface WorkerApi {
         @Body body: RequestBody,
     ): StorePutDto
 
+    // ---------- 전체 사용자 공용 유사 역사 질문 캐시 ----------
+    @GET("shared-cache")
+    suspend fun sharedCache(@Query("figureId") figureId: String): SharedCacheResponseDto
+
+    @POST("shared-cache")
+    suspend fun putSharedCache(@Body body: SharedCacheUpBody): OkDto
+
     // ---------- 회원 · 사용자별 저장 · 퀴즈 ----------
     @POST("auth/signup")
     suspend fun signup(@Body body: SignupBody): AuthDto
@@ -117,6 +125,33 @@ interface WorkerApi {
         @Body body: RequestBody,
     ): StorePutDto
 }
+
+@Serializable
+data class SharedCitationDto(
+    val source: String = "",
+    val excerpt: String = "",
+    val refId: String? = null,
+)
+
+@Serializable
+data class SharedCacheItemDto(
+    val question: String = "",
+    val answer: String = "",
+    val citations: List<SharedCitationDto> = emptyList(),
+)
+
+@Serializable
+data class SharedCacheResponseDto(
+    val items: List<SharedCacheItemDto> = emptyList(),
+)
+
+@Serializable
+data class SharedCacheUpBody(
+    val figureId: String,
+    val question: String,
+    val answer: String,
+    val citations: List<SharedCitationDto> = emptyList(),
+)
 
 @Serializable
 data class StoreModelDto(
@@ -211,7 +246,6 @@ data class LogBody(
 @Serializable
 data class LogDto(val saved: Boolean = false, val learned: Boolean = false)
 
-/** scope: mine = 내 질문 퀴즈, all = 모두의 랜덤 퀴즈 */
 @Serializable
 data class NewQuizBody(val count: Int = 5, val scope: String = "mine")
 
@@ -238,7 +272,6 @@ data class QuizDto(
 @Serializable
 data class QuizHistoryDto(val id: String, val at: String, val score: Int, val total: Int, val scope: String = "mine")
 
-/** current = 내 질문 퀴즈, common = 통합 퀴즈, rounds = 다 푼 퀴즈(문제·내 답) */
 @Serializable
 data class QuizStateDto(
     val current: QuizDto? = null,

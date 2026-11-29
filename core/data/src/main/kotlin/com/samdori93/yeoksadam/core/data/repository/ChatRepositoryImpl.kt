@@ -14,6 +14,8 @@ import com.samdori93.yeoksadam.core.domain.repository.CatalogRepository
 import com.samdori93.yeoksadam.core.domain.repository.ChatRepository
 import com.samdori93.yeoksadam.core.domain.repository.SettingsRepository
 import com.samdori93.yeoksadam.core.network.worker.ExternalBody
+import com.samdori93.yeoksadam.core.network.worker.SharedCacheUpBody
+import com.samdori93.yeoksadam.core.network.worker.SharedCitationDto
 import com.samdori93.yeoksadam.core.network.worker.TalkBody
 import com.samdori93.yeoksadam.core.network.worker.TalkLine
 import com.samdori93.yeoksadam.core.network.worker.TtsBody
@@ -32,14 +34,6 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import javax.inject.Inject
 
-/**
- * 인물 대화 — 역사담 웹앱과 같은 서버·규칙.
- *  - 기본: Worker /chat (인물에 연결된 유적 설명을 근거로)
- *  - RAG 서버: Worker /rag (질문마다 유적 1,486곳 자료 검색, 근거 유적 표시)
- *  - 외부 RAG: historydam backend /v1/chat (없으면 예전 /chat)
- *  - 백엔드 RAG(기본): historydam backend 의 RAG 를 앱 안에서 직접 ([BackendRagChat])
- * 질문·답은 Room 에 저장해 다시 들어와도 이어진다(대화 기록 보존). 오류 안내는 저장하지 않는다.
- */
 class ChatRepositoryImpl @Inject constructor(
     private val worker: WorkerApi,
     private val chatDao: ChatDao,
@@ -56,14 +50,23 @@ class ChatRepositoryImpl @Inject constructor(
     override fun sendMessage(figureId: String, message: String): Flow<ChatMessage> = flow {
         chatDao.insertMessage(ChatMessageEntity(figureId = figureId, role = Role.USER.name, text = message))
         val settings = settingsRepository.settings.first()
+        val isHistory = backendRag.isHistoryQuestion(message)
         val reply = try {
             when (settings.mode) {
                 ChatMode.EXTERNAL -> external(settings.externalUrl, figureId, message)
-                ChatMode.BACKEND -> backendRag.ask(figureId, message)
+                ChatMode.BACKEND -> {
+                    val pastPairs = if (isHistory) {
+                        val shared = fetchSharedCache(figureId)
+                        val local = buildCachedQaPairs(figureId)
+                        shared + local
+                    } else {
+                        emptyList()
+                    }
+                    backendRag.ask(figureId, message, cachedHistory = pastPairs)
+                }
                 else -> {
                     val lines = chatDao.recent(figureId, HISTORY_LIMIT)
                         .map { TalkLine(mine = it.role == Role.USER.name, text = it.text) }
-                    // 지식 경계는 늘 켠다 (인물 사후의 일은 답하지 않음)
                     val body = TalkBody(figureId = figureId, lines = lines, boundary = true)
                     val r = if (settings.mode == ChatMode.RAG) worker.rag(body) else worker.chat(body)
                     ChatMessage(
@@ -93,17 +96,69 @@ class ChatRepositoryImpl @Inject constructor(
                     ),
                 ),
             )
-            // 로그인했으면 서버의 사용자 파일에도 저장. RAG 근거(출처) 없이 답했으면 서버가 이 사용자의 RAG 자료로 배운다
             val figure = catalog.figure(figureId.removePrefix("fig_"))
             account.log(figureId, figure?.name, settings.mode.name, message, reply.text, reply.citations.isNotEmpty(), figure?.died)
+
+            // 의도 분류 모델이 '역사 질문(1)'으로 판정했고 캐시 재사용이 아닌 신규 답변일 때만 전체 공용 캐시에 업로드 (일상 대화 제외)
+            val wasCached = reply.citations.any { it.source == "유사 질문 캐시" }
+            if (isHistory && !wasCached && settings.mode == ChatMode.BACKEND) {
+                runCatching {
+                    worker.putSharedCache(
+                        SharedCacheUpBody(
+                            figureId = figureId.removePrefix("fig_"),
+                            question = message,
+                            answer = reply.text,
+                            citations = reply.citations.map { SharedCitationDto(it.source, it.excerpt, it.refId) },
+                        ),
+                    )
+                }
+            }
         }
         emit(reply)
     }
 
-    /** 외부 RAG 서버 — historydam 새 주소 /v1/chat 을 먼저, 없으면(404·405) 예전 /chat */
+    /** 서버 전체 사용자 공용 캐시(GET /shared-cache) 조회 — 서버 배포 전이라도 오류 없이 빈 목록 반환 */
+    private suspend fun fetchSharedCache(figureId: String): List<BackendRagChat.CachedQa> =
+        runCatching {
+            worker.sharedCache(figureId.removePrefix("fig_")).items.map { item ->
+                BackendRagChat.CachedQa(
+                    question = item.question,
+                    answer = item.answer,
+                    citations = item.citations.map { Citation(it.source, it.excerpt, it.refId) },
+                )
+            }
+        }.getOrDefault(emptyList())
+
+    /** 로컬 DB(서버 동기화 기록 포함)에서 과거 USER 질문 -> FIGURE 답변 쌍을 추출한다 */
+    private suspend fun buildCachedQaPairs(figureId: String): List<BackendRagChat.CachedQa> {
+        val entities = chatDao.recent(figureId, CACHE_SCAN_LIMIT).dropLast(1)
+        val pairs = mutableListOf<BackendRagChat.CachedQa>()
+        var pendingQuestion: String? = null
+        for (e in entities) {
+            when (e.role) {
+                Role.USER.name -> pendingQuestion = e.text
+                Role.FIGURE.name -> {
+                    val q = pendingQuestion
+                    if (!q.isNullOrBlank() && e.text.isNotBlank()) {
+                        val citations = if (e.citationsJson.isBlank()) {
+                            emptyList()
+                        } else {
+                            runCatching { json.decodeFromString<List<StoredCitation>>(e.citationsJson) }
+                                .getOrDefault(emptyList())
+                                .filter { it.source != "유사 질문 캐시" }
+                                .map { Citation(it.source, it.excerpt, it.refId) }
+                        }
+                        pairs.add(BackendRagChat.CachedQa(question = q, answer = e.text, citations = citations))
+                    }
+                    pendingQuestion = null
+                }
+            }
+        }
+        return pairs
+    }
+
     private suspend fun external(base: String, figureId: String, question: String): ChatMessage {
         check(base.startsWith("https://") || base.startsWith("http://")) { "메뉴 설정에서 외부 RAG 서버 주소를 입력해 주세요." }
-        // 백엔드는 인물 ID 를 접두사 없이 밑줄로 쓴다 (fig_sejong → sejong, jang-yeongsil → jang_yeongsil)
         val body = ExternalBody(figureId = figureId.removePrefix("fig_").replace('-', '_'), question = question)
         val r = try {
             worker.external("$base/v1/chat", body)
@@ -151,7 +206,6 @@ class ChatRepositoryImpl @Inject constructor(
 
     private fun systemMessage(text: String) = ChatMessage(role = Role.FIGURE, text = text, system = true)
 
-    /** 서버 오류 본문 {error} 를 그대로 보여 준다 */
     private fun serverError(e: HttpException): String {
         val msg = runCatching {
             json.parseToJsonElement(e.response()?.errorBody()?.string().orEmpty()).jsonObject["error"]?.jsonPrimitive?.content
@@ -160,8 +214,8 @@ class ChatRepositoryImpl @Inject constructor(
     }
 
     private companion object {
-        /** 서버에 보낼 최근 대화 줄 수 (웹앱과 같음) */
         const val HISTORY_LIMIT = 20
+        const val CACHE_SCAN_LIMIT = 200
         const val TTS_MAX = 600
     }
 }

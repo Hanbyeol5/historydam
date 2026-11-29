@@ -1,6 +1,7 @@
 package com.samdori93.yeoksadam.core.backend
 
 import android.content.Context
+import android.util.Log
 import com.samdori93.yeoksadam.core.common.dispatcher.DispatcherProvider
 import com.samdori93.yeoksadam.core.common.result.getOrNull
 import com.samdori93.yeoksadam.core.domain.model.ChatMessage
@@ -20,14 +21,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.sqrt
 
-/**
- * 백엔드 RAG — historydam backend(main.py `POST /v1/chat`)를 서버 없이 앱 안에서 그대로 돌린다.
- *  1) 질문 의도 분류 ([IntentClassifier]) — 단순 대화면 자료 검색을 건너뛴다
- *  2) 역사 질의면 공공기관 자료 7곳을 동시에 검색 (인물 검색어 + 질문 핵심어 2개, 국가유산청은 인물의 관련 유적)
- *  3) 인물 설정·참고 자료·질문으로 프롬프트를 만들어 Gemini 에 묻는다
- * 백엔드에 설정이 있는 세종대왕·이순신·장영실은 그 설정을, 나머지 인물은 앱의 인물 자료(직함·생몰년·말씨)로 만든 설정을 쓴다.
- */
 @Singleton
 class BackendRagChat @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -43,15 +38,25 @@ class BackendRagChat @Inject constructor(
         IntentClassifier.fromJson(context.assets.open(MODEL_ASSET).bufferedReader(Charsets.UTF_8).use { it.readText() })
     }
 
-    /**
-     * 지식 경계는 늘 켠다: 사후의 일을 묻는 질문은 [KnowledgeBoundary] 가 LLM 없이 거절하고,
-     * 프롬프트에도 원칙 4(세상을 떠난 뒤의 일은 모른다)를 넣는다. [boundary] 는 예전 설정 호환용으로만 받는다.
-     */
+    /** 의도 분류 모델을 통해 역사 질문(true)인지 일상 대화(false)인지 판별한다 */
+    fun isHistoryQuestion(question: String): Boolean = classifier.isHistoryQuestion(question)
+
+    /** 과거 대화 캐시 항목 (질문, 답변, 기존 출처) */
+    data class CachedQa(
+        val question: String,
+        val answer: String,
+        val citations: List<Citation> = emptyList(),
+    )
+
     @Suppress("UNUSED_PARAMETER")
-    suspend fun ask(figureId: String, question: String, boundary: Boolean = true): ChatMessage = withContext(dispatchers.io) {
-        archives.prefetch() // 검색어를 받지 않는 지식이음 목록 3개를 뒤에서 미리 받아 둔다
+    suspend fun ask(
+        figureId: String,
+        question: String,
+        boundary: Boolean = true,
+        cachedHistory: List<CachedQa> = emptyList(),
+    ): ChatMessage = withContext(dispatchers.io) {
+        archives.prefetch()
         val figure = figureOf(figureId)
-        // 서버(RAG 자료 편집기 「외부 RAG 인물 설정」)에서 고친 인물 설정이 있으면 그것을 쓴다
         val persona = store.personas()[figureId.removePrefix("fig_")]
             ?.let { Persona(name = it.name, era = it.era, maxYear = it.maxYear, keyword = it.keyword, persona = it.persona) }
             ?: personaOf(figureId, figure)
@@ -64,24 +69,41 @@ class BackendRagChat @Inject constructor(
                 return@withContext ChatMessage(role = Role.FIGURE, text = KnowledgeBoundary.reply(figure?.style, died))
             }
         }
+
+        val isHistory = isHistoryQuestion(question)
+
+        // [유사 질문 캐싱] 역사 질문일 때만 공공 API·Gemini 호출 전에 기존 공용/로컬 기록에서 유사 질문 먼저 탐색
+        if (isHistory) {
+            val learnedPairs = runCatching { account.learnedContext(figureId) }.getOrDefault(emptyList())
+                .mapNotNull { parseQaPair(it.text)?.let { (q, a) -> CachedQa(q, a) } }
+            val hit = findSimilarCachedQa(question, cachedHistory + learnedPairs)
+            if (hit != null) {
+                Log.d("BackendRagChat", "유사 질문 캐시 적중! 공공 API 및 Gemini 호출 생략: $question")
+                val cacheNotice = Citation(source = "유사 질문 캐시", excerpt = "이전 질문: ${hit.question.take(60)}")
+                return@withContext ChatMessage(
+                    role = Role.FIGURE,
+                    text = clean(hit.answer),
+                    citations = hit.citations + cacheNotice,
+                )
+            }
+        }
+
         val keyword = optimizedQuery(persona.keyword, question)
-        val contexts = if (classifier.isHistoryQuestion(question)) {
-            // 서버에 올린 RAG 자료(이 인물·유적에 연결된 .md) + 공공기관 자료 7곳
+        val (officialContexts, unverifiedMemos) = if (isHistory) {
             coroutineScope {
                 val uploaded = async { store.contextFor(figureId).map { "[출처: 역사담 자료 · ${it.source}] ${it.text}" } }
-                // 로그인 사용자가 전에 물어 배운 질문·답 (이 사용자의 RAG 자료)
-                val mine = async { account.learnedContext(figureId).map { "[출처: ${it.source}] ${it.text}" } }
                 val found = async { search(keyword, sitesOf(figure)) }
-                uploaded.await() + mine.await() + found.await()
+                val mine = async { account.learnedContext(figureId).map { it.text } }
+                (uploaded.await() + found.await()) to mine.await()
             }
         } else {
-            emptyList()
+            emptyList<String>() to emptyList()
         }
-        val answer = clean(gemini.generate(prompt(persona, contexts, question, true)))
-        ChatMessage(role = Role.FIGURE, text = answer, citations = contexts.map(::citationOf))
+
+        val answer = clean(gemini.generate(prompt(persona, officialContexts, unverifiedMemos, question, true)))
+        ChatMessage(role = Role.FIGURE, text = answer, citations = officialContexts.map(::citationOf))
     }
 
-    /** 백엔드의 5곳 중 한국고고학사전(검색 불가)은 국가유산청 국가유산 정보(인물의 관련 유적)로 바꾸고, 지식이음 조상화·고문헌을 더했다 (공공기관 자료 7곳) */
     private suspend fun search(keyword: String, sites: List<PublicArchiveDataSource.SiteRef>): List<String> = coroutineScope {
         listOf<() -> List<String>>(
             { archives.museum(keyword) },
@@ -97,7 +119,6 @@ class BackendRagChat @Inject constructor(
     private suspend fun figureOf(figureId: String): Figure? =
         figures.getFigure(figureId).getOrNull() ?: figures.getFigure(figureId.removePrefix("fig_")).getOrNull()
 
-    /** 인물의 관련 유적 (인물 자료에 적힌 순서 — 대표 유적이 먼저) */
     private suspend fun sitesOf(figure: Figure?): List<PublicArchiveDataSource.SiteRef> =
         figure?.relatedSiteIds.orEmpty().take(MAX_SITES).map { id ->
             PublicArchiveDataSource.SiteRef(id = id, name = catalog.site(id)?.name.orEmpty())
@@ -129,8 +150,86 @@ class BackendRagChat @Inject constructor(
     internal companion object {
         const val MODEL_ASSET = "intent_model.json"
         const val MAX_SITES = 3
+        private const val SIMILARITY_THRESHOLD = 0.72
 
-        /** 백엔드 FIGURE_INFO (main.py) 그대로 */
+        fun findSimilarCachedQa(question: String, records: List<CachedQa>): CachedQa? {
+            val targetTokens = tokenize(question)
+            if (targetTokens.isEmpty()) return null
+
+            var bestScore = 0.0
+            var bestItem: CachedQa? = null
+
+            for (item in records) {
+                if (item.question.isBlank() || item.answer.isBlank()) continue
+                val score = cosineSimilarity(targetTokens, tokenize(item.question))
+                if (score >= SIMILARITY_THRESHOLD && score > bestScore) {
+                    bestScore = score
+                    bestItem = item
+                }
+            }
+            return bestItem
+        }
+
+        fun findSimilarCachedAnswer(question: String, records: List<String>): String? =
+            findSimilarCachedQa(
+                question,
+                records.mapNotNull { parseQaPair(it)?.let { (q, a) -> CachedQa(q, a) } },
+            )?.answer?.let(::clean)
+
+        private fun parseQaPair(raw: String): Pair<String, String>? {
+            val trimmed = raw.trim()
+            if (trimmed.isBlank()) return null
+
+            val qaRegex = Regex("""^(?:Q|질문)\s*[:：]\s*(.+?)\s*(?:\n+|/|\|)\s*(?:A|답변)\s*[:：]\s*(.+)$""", RegexOption.DOT_MATCHES_ALL)
+            qaRegex.find(trimmed)?.let {
+                return it.groupValues[1].trim() to it.groupValues[2].trim()
+            }
+
+            val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            if (lines.size >= 2) {
+                val q = lines.first().removePrefix("Q:").removePrefix("질문:").trim()
+                val a = lines.drop(1).joinToString(" ").removePrefix("A:").removePrefix("답변:").trim()
+                return q to a
+            }
+            return null
+        }
+
+        private fun tokenize(text: String): Map<String, Double> {
+            val cleaned = text.lowercase()
+                .replace(Regex("""[^가-힣a-z0-9\s]"""), " ")
+                .trim()
+            if (cleaned.isBlank()) return emptyMap()
+
+            val counts = mutableMapOf<String, Double>()
+            val words = cleaned.split(Regex("""\s+""")).filter { it.length >= 2 }
+            for (w in words) {
+                counts[w] = (counts[w] ?: 0.0) + 1.0
+                if (w.length >= 3) {
+                    for (i in 0 until w.length - 1) {
+                        val gram = w.substring(i, i + 2)
+                        counts[gram] = (counts[gram] ?: 0.0) + 0.5
+                    }
+                }
+            }
+            return counts
+        }
+
+        private fun cosineSimilarity(a: Map<String, Double>, b: Map<String, Double>): Double {
+            if (a.isEmpty() || b.isEmpty()) return 0.0
+            var dot = 0.0
+            var normA = 0.0
+            var normB = 0.0
+            for ((k, v) in a) {
+                normA += v * v
+                b[k]?.let { dot += v * it }
+            }
+            for ((_, v) in b) {
+                normB += v * v
+            }
+            if (normA == 0.0 || normB == 0.0) return 0.0
+            return dot / (sqrt(normA) * sqrt(normB))
+        }
+
         val BACKEND_FIGURES = mapOf(
             "sejong" to Persona(
                 name = "세종대왕", era = "조선", maxYear = 1450, keyword = "세종",
@@ -146,10 +245,8 @@ class BackendRagChat @Inject constructor(
             ),
         )
 
-        /** fig_sejong · jang-yeongsil · yi_sun_sin → sejong · jangyeongsil · yisunsin */
         fun normalize(id: String) = id.removePrefix("fig_").replace("-", "").replace("_", "")
 
-        /** 백엔드에 없는 인물 — 앱 인물 자료로 백엔드와 같은 모양의 설정을 만든다 */
         fun personaFrom(f: Figure): Persona {
             val died = f.died ?: 2026
             val tone = when (f.style) {
@@ -158,27 +255,23 @@ class BackendRagChat @Inject constructor(
                 "lady" -> "단아하고 온화하며 기품 있는 어조(~하옵니다, ~이지요)를 쓴다."
                 else -> "선비로서 차분하고 품위 있는 어조(~하오, ~이외다)를 쓴다."
             }
-            // 예: 「정조(1752–1800)이다. 조선 제22대 국왕. 개혁 군주로 … 어조를 쓴다.」
             val years = f.years.takeIf { it.isNotBlank() && it.any(Char::isDigit) }?.let { "($it)" }.orEmpty()
             val title = f.title.takeIf { it.isNotBlank() }?.let { "$it." }.orEmpty()
             return Persona(
                 name = f.name,
                 era = if (died <= 1392) "고려" else "조선",
                 maxYear = died,
-                // 「태조 이성계」→ 이성계, 「세종대왕」→ 세종 (백엔드 검색어와 같은 방식)
                 keyword = f.name.split(' ').last().removeSuffix("대왕"),
                 persona = "${f.name}$years 이다. $title ${f.bio.trim()} $tone".replace(Regex("\\s+"), " ").replace(" 이다.", "이다.").trim(),
             )
         }
 
-        /** 백엔드 get_optimized_query — 질문에서 문장부호를 빼고 2자 이상 낱말 2개를 인물 검색어에 붙인다 */
         fun optimizedQuery(keyword: String, question: String): String {
             val cleaned = question.filter { it.isLetterOrDigit() || it == '_' || it.isWhitespace() }
             val words = cleaned.split(Regex("\\s+")).filter { it.length > 1 && it != keyword }.take(2)
             return if (words.isEmpty()) keyword else "$keyword ${words.joinToString(" ")}"
         }
 
-        /** 「[출처: 국가기록원 API] 내용」 → 출처 · 내용 */
         fun citationOf(context: String): Citation {
             val m = Regex("^\\[출처: (.+?)]\\s*(.*)$", RegexOption.DOT_MATCHES_ALL).find(context)
             return if (m == null) {
@@ -190,19 +283,33 @@ class BackendRagChat @Inject constructor(
 
         private const val EXCERPT = 90
 
-        /**
-         * 인물 답변 프롬프트 — 백엔드 main.py 의 원칙을 따르되, 「AI 말투」를 없애도록 답변 형식을 정했다.
-         * 말투를 바꾸려면 [ANSWER_STYLE](모든 인물 공통 형식)을, 인물별 어조는 RAG 자료 편집기 「외부 RAG 인물 설정」의 말투를 고친다.
-         * 원칙 4(세상을 떠난 뒤의 일은 모른다)는 지식 경계가 켜졌을 때만 (지금은 늘 켬).
-         */
-        fun prompt(p: Persona, contexts: List<String>, question: String, boundary: Boolean): String {
+        fun prompt(p: Persona, contexts: List<String>, question: String, boundary: Boolean): String =
+            prompt(p, contexts, emptyList(), question, boundary)
+
+        fun prompt(
+            p: Persona,
+            contexts: List<String>,
+            unverifiedMemos: List<String>,
+            question: String,
+            boundary: Boolean,
+        ): String {
             val contextText = if (contexts.isNotEmpty()) {
                 contexts.joinToString("\n")
             } else {
                 "(찾은 기록 없음) '${p.name}'에 대해 널리 알려진 사실만 말하고, 기록에 없는 연도·숫자·인물·일화는 지어내지 마라."
             }
+            val memoBlock = if (unverifiedMemos.isEmpty()) {
+                ""
+            } else {
+                """
+
+[이전 대화 내용 — 검증 안 됨]
+아래는 과거 대화에서 오간 기록으로 공식 사료 검증을 거치지 않았다. 사실 근거로 단정하거나 출처처럼 말하지 말고, 앞뒤 대화 맥락을 맞추는 참고용으로만 쓰라.
+${unverifiedMemos.joinToString("\n")}
+"""
+            }
             val rule4 = if (!boundary) "" else "\n4. 너는 네가 세상을 떠난 ${p.maxYear}년 이후에 일어난 미래의 역사나 현대의 일에 대해서는 전혀 알지 못한다. " +
-                "참고 지식에 없거나 네가 살던 시기 이후의 미래 일을 물어보면 인물의 성격에 맞춰 \"내가 살아있을 적에는 들어보지 못한 후세의 일이로다\"라는 식으로 페르소나를 유지하며 모른다고 답하라."
+                    "참고 지식에 없거나 네가 살던 시기 이후의 미래 일을 물어보면 인물의 성격에 맞춰 \"내가 살아있을 적에는 들어보지 못한 후세의 일이로다\"라는 식으로 페르소나를 유지하며 모른다고 답하라."
             return """
 너는 ${p.era}시대를 살다 간 역사적 인물 '${p.name}'이다. 지금 너를 찾아온 사람과 마주 앉아 직접 말하고 있다.
 [상세 신분 및 말투 지침]
@@ -217,13 +324,12 @@ $ANSWER_STYLE
 
 [실시간 참고 역사 자료]
 $contextText
-
+$memoBlock
 [사용자 질문]
 $question
 """
         }
 
-        /** 모든 인물 공통 답변 형식 — 「AI 말투」 금지 목록. 고치면 모든 인물 답에 바로 반영된다 */
         val ANSWER_STYLE = """
 [답변 형식 — 반드시 지켜라]
 - 사람이 소리 내어 말하듯 2~4문장의 이어지는 말로 답하라. 질문이 깊어도 6문장을 넘기지 마라.
@@ -241,10 +347,6 @@ $question
         private val SOURCE_TAG = Regex("""\[출처:[^\]]*]""")
         private val EMOJI = Regex("""[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}\x{FE0F}]""")
 
-        /**
-         * 모델이 규칙을 어기고 남긴 AI 말투 흔적을 지운다 — 굵게·제목·글머리표·출처 표시·이모지를 빼고 줄을 한 문단으로 잇는다.
-         * 화면 자막과 음성(TTS)이 같은 글을 읽으므로 기호가 남지 않게 한다.
-         */
         fun clean(answer: String): String {
             val s = answer
                 .replace(MARKDOWN_BOLD) { it.groupValues[1].ifEmpty { it.groupValues[2] } }
